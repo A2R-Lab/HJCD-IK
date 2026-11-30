@@ -12,6 +12,8 @@
 #include <cmath>
 #include "tree/hjcd_tree_math.cuh"
 #include "tree/hjcd_tree_lm.h"
+#include <type_traits>
+#include "hjcd_post_lm_hook.h"
 #include "kernel/cuda_memory.h"
 #include "grid_collision_geometry.cuh"   // GRiD 0.6.0 environment primitives + DeviceEnvironment (M6a)
 
@@ -1341,6 +1343,12 @@ void lm(const T* q0, int B, const ProblemIn<T>& in, const LMConfig& cfg, LMOut<T
     download(out.solve_fail, d.solve_fail, B); download(out.kicks, d.kicks, B);
 }
 
+// Optional post-LM device hook (hjcd_post_lm_hook.h). Called on the default stream AFTER the selection kernel is
+// enqueued and before the solve's final synchronisation, with the device-resident post-LM candidates d.x [B,N] and
+// bases d.base [B,7] (nullptr without a floating base). It must only read them (shadow mode).
+std::atomic<PostLmHookF32> g_post_lm_hook_f32{nullptr};
+std::atomic<PostLmHookF64> g_post_lm_hook_f64{nullptr};
+
 template<typename T>
 void solve_batch(const T* seeds, int P, int S, int M, const ProblemIn<T>& in, const LMConfig& cfg,
                  LMOut<T>* raw, SelectOut<T>& sel, BatchTiming* timing, const CoarseConfig* coarse, CoarseIO<T>* cio,
@@ -1440,6 +1448,8 @@ void solve_batch(const T* seeds, int P, int S, int M, const ProblemIn<T>& in, co
     launch_topM<T>(d.x, d.pn, d.on, d.cost, d.success, d_seeds, din.active, P, S, M, cfg.eps_pos, cfg.eps_ori, ds,
                    d.base, din.base, d_est, d_emin, env ? env->selection : ENV_SELECT_GATE, deo,
                    d_sst, d_smin, self ? self->selection : ENV_SELECT_ANNOTATE, dxo);
+    if constexpr (std::is_same<T, float>::value) { if (auto h = g_post_lm_hook_f32.load(std::memory_order_acquire)) h(d.x, in.base ? d.base : nullptr, B, N); }
+    else { if (auto h = g_post_lm_hook_f64.load(std::memory_order_acquire)) h(d.x, in.base ? d.base : nullptr, B, N); }
     CUDA_OK(cudaEventRecord(e2));
     CUDA_OK(cudaEventSynchronize(e2));
     float lm_ms = 0, sel_ms = 0, env_ms = 0;

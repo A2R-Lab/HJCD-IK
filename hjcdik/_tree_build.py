@@ -107,8 +107,13 @@ def describe(urdf, targets_spec):
 
 
 def build_tree(urdf, targets_spec, *, name: Optional[str] = None, cache_dir=None, cuda_arch: Optional[int] = None,
-               force_rebuild: bool = False, plan_only: bool = False):
-    """Build (or reuse) the tree-model artifact for `urdf` + `targets_spec` and return a `TreeArtifact`."""
+               force_rebuild: bool = False, plan_only: bool = False, extension: Optional[dict] = None):
+    """Build (or reuse) the tree-model artifact for `urdf` + `targets_spec` and return a `TreeArtifact`.
+
+    `extension` (optional, used by CRAG's GRiD self-collision shadow): extra translation units compiled into the SAME artifact,
+    dict(binding=<replacement for bindings/tree_fk_module.cpp>, lm=<replacement for tree/hjcd_tree_lm.cu>, sources=[...], headers=[...], include_dirs=[...],
+    defines={...}). The defines enter the content identity, so an extended build never aliases the plain one."""
+    ext = extension or {}
     grid_rbd = _grid_rbd()
     urdf_path, model, spec_sha, urdf_sha = describe(urdf, targets_spec)
     name = _check_name(name or f"{robot_name(urdf_path)}-tree")
@@ -123,22 +128,23 @@ def build_tree(urdf, targets_spec, *, name: Optional[str] = None, cache_dir=None
         raise BuildError("runtime robot builds need pybind11: pip install 'hjcdik[build]'") from error
     nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
     module = _module_name(name)
-    defines = {"HJCDIK_TREE_MODULE_NAME": module, "HJCDIK_TREE_ABI": str(TREE_ABI),
+    defines = {**ext.get("defines", {}), "HJCDIK_TREE_MODULE_NAME": module, "HJCDIK_TREE_ABI": str(TREE_ABI),
                "HJCDIK_ROBOT_NAME": f'"{robot_name(urdf_path)}"', "HJCDIK_TARGETS_SHA256": f'"{spec_sha}"'}
     try:
         result = grid_rbd.build_artifact(
             CONSUMER, name, urdf_path, cache_dir=cache_dir, cuda_arch=cuda_arch, force_rebuild=force_rebuild,
             plan_only=plan_only, ee_joint_names=[frames[0]], algorithm_list="kinematics", emit_plant=False,
             collision=False,
-            sources=[root / "tree" / "hjcd_tree_fk.cu", root / "tree" / "hjcd_tree_lm.cu", root / "bindings" / "tree_fk_module.cpp"],
-            headers=[root / "tree" / "hjcd_tree_fk.h", root / "tree" / "hjcd_tree_lm.h", root / "tree" / "hjcd_tree_math.cuh", root / "kernel" / "cuda_memory.h", root / "kernel" / "util.h",
-                     side / "hjcd_joint_model.h", side / "hjcd_targets.cuh"],
-            include_dirs=[side, root, sysconfig.get_paths()["include"], pybind11.get_include()],
+            sources=[root / "tree" / "hjcd_tree_fk.cu", Path(ext.get("lm", root / "tree" / "hjcd_tree_lm.cu")),
+                     Path(ext.get("binding", root / "bindings" / "tree_fk_module.cpp")), *ext.get("sources", [])],
+            headers=[root / "tree" / "hjcd_tree_fk.h", root / "tree" / "hjcd_tree_lm.h", root / "tree" / "hjcd_post_lm_hook.h", root / "tree" / "hjcd_tree_math.cuh", root / "kernel" / "cuda_memory.h", root / "kernel" / "util.h",
+                     side / "hjcd_joint_model.h", side / "hjcd_targets.cuh", *ext.get("headers", [])],
+            include_dirs=[*ext.get("include_dirs", []), side, root, sysconfig.get_paths()["include"], pybind11.get_include()],
             defines=[f"{k}={v}" for k, v in defines.items()],
             extra_flags=["-Xptxas=-O3", "--expt-relaxed-constexpr",
                          "--compiler-options=-fvisibility=hidden,-fvisibility-inlines-hidden,-fno-gnu-unique"],
             link_flags=["--cudart=shared", f"-Xlinker=-rpath={Path(nvcc).resolve().parent.parent / 'lib64'}"],
-            artifact_name=f"hjcdik_tree_{module[13:]}.so")
+            artifact_name=f"hjcdik_tree_{module[13:]}.so", python_extension=True)
     except (RuntimeError, ValueError, FileNotFoundError) as error:
         raise BuildError(f"tree build of {name!r} failed: {error}") from error
     if plan_only:

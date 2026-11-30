@@ -10,6 +10,10 @@
 #include <cmath>
 #include <stdexcept>
 #include "hjcd_targets.cuh"
+#ifdef HJCDIK_GRID_SELF_CC
+#include "crag_grid_l2.h"
+#include "grid_cc_layout.h"
+#endif
 
 #ifndef HJCDIK_TREE_MODULE_NAME
 #error "HJCDIK_TREE_MODULE_NAME must name the per-artifact module"
@@ -675,6 +679,72 @@ py::dict select_py(carr<T> q, carr<T> pe, carr<T> oe, carr<T> cost, py::array_t<
     return d;
 }
 
+
+#ifdef HJCDIK_GRID_SELF_CC
+// Optional (HJCDIK_GRID_SELF_CC): GRiD-generated self-collision compiled into the same artifact by a consumer (CRAG).
+// Layout "grid": q (B, GRID_CC_NUM_POS) = [x y z, qx qy qz qw, 29 joints in GRID_CC_JOINT_ORDER].
+// Layout "tree": q (B, NUM_JOINTS) in this module's joint order + base (B,7) = [x y z, qw qx qy qz] (HJCD base_poses);
+// packed on the host into the grid layout with GRID_CC_TREE_TO_GRID (grid joint slot k <- tree joint perm[k]).
+// Input contract: base quaternions are used as given (not normalised here); pass unit quaternions. Self-collision
+// itself cannot depend on the base pose, but an environment channel sharing this packing would.
+py::dict grid_cc_dict(py::array_t<unsigned char>& fr, const crag_grid_cc::Timing& t) {
+    // H4/H5: device status 0 = colliding, 1 = free, 2 = invalid / not evaluated. collision_free is (status == 1) only.
+    py::dict d; d["status"] = fr; d["collision_free"] = fr.attr("__eq__")(1); d["colliding"] = fr.attr("__eq__")(0);
+    d["valid"] = fr.attr("__ne__")(2);
+    py::dict tt; tt["init_ms"] = t.init_ms; tt["h2d_ms"] = t.h2d_ms; tt["kernel_ms"] = t.kernel_ms; tt["d2h_ms"] = t.d2h_ms;
+    tt["model_initialized_this_call"] = bool(t.model_initialized_this_call); d["timing"] = tt; return d;
+}
+
+py::dict grid_cc_run(const float* q, py::ssize_t B) {
+    py::array_t<unsigned char> fr({B}); crag_grid_cc::Timing t{};
+    int rc; { py::gil_scoped_release g; rc = crag_grid_cc::self_collision(q, int(B), fr.mutable_data(), &t); }
+    if (rc) throw std::runtime_error("GRiD self-collision kernel failed: cudaError " + std::to_string(rc));
+    return grid_cc_dict(fr, t);
+}
+
+py::dict grid_self_collision_py(py::array_t<float, py::array::c_style | py::array::forcecast> q) {
+    need(q.ndim() == 2 && q.shape(1) == crag_grid_cc::num_pos(), "q must be (B, GRID_CC_NUM_POS) GRiD floating-base layout");
+    need(q.shape(0) >= 1, "need B >= 1");
+    return grid_cc_run(q.data(), q.shape(0));
+}
+
+py::dict grid_self_collision_tree_py(py::array_t<float, py::array::c_style | py::array::forcecast> q,
+                                     py::array_t<float, py::array::c_style | py::array::forcecast> base) {
+    need(q.ndim() == 2 && q.shape(1) == NUM_JOINTS, "q must be (B, NUM_JOINTS) in tree joint order");
+    const py::ssize_t B = q.shape(0);
+    need(B >= 1, "need B >= 1");
+    need(base.ndim() == 2 && base.shape(0) == B && base.shape(1) == 7, "base must be (B,7) xyz + wxyz");
+    const int NQ = crag_grid_cc::num_pos();
+    static_assert(sizeof(GRID_CC_TREE_TO_GRID) / sizeof(int) == NUM_JOINTS, "tree->grid permutation size");
+    std::vector<float> g(size_t(B) * NQ);
+    for (py::ssize_t b = 0; b < B; ++b) {
+        const float* x = base.data() + 7 * b; const float* qj = q.data() + NUM_JOINTS * b; float* o = g.data() + NQ * b;
+        o[0] = x[0]; o[1] = x[1]; o[2] = x[2]; o[3] = x[4]; o[4] = x[5]; o[5] = x[6]; o[6] = x[3];   // wxyz -> xyzw
+        for (int k = 0; k < NUM_JOINTS; ++k) o[7 + k] = qj[GRID_CC_TREE_TO_GRID[k]];
+    }
+    return grid_cc_run(g.data(), B);
+}
+
+// Device-resident shadow evaluation of the post-LM candidates of the NEXT solve calls (diagnostic only).
+py::dict grid_shadow_last_py() {
+    const int B = crag_grid_cc::shadow_last_B();
+    py::array_t<unsigned char> st({py::ssize_t(B > 0 ? B : 0)});
+    float pack_ms = 0, kernel_ms = 0; int calls = 0; std::vector<float> qd;
+    int rc = crag_grid_cc::shadow_last(st.mutable_data(), B, &pack_ms, &kernel_ms, &calls, &qd);
+    if (rc < 0) throw std::runtime_error("GRiD shadow evaluation failed: code " + std::to_string(rc));
+    // H5 (review): B was read under a separate lock; a concurrent solve may have changed last_B since. Expose exactly the
+    // rc entries shadow_last copied under its own lock, never an uninitialised tail.
+    py::array_t<unsigned char> out({py::ssize_t(rc)});
+    std::copy(st.data(), st.data() + rc, out.mutable_data());
+    py::dict d; d["status"] = out; d["B"] = rc; d["pack_ms"] = pack_ms; d["kernel_ms"] = kernel_ms; d["calls"] = calls;
+    if (!qd.empty() && qd.size() == size_t(rc) * size_t(crag_grid_cc::num_pos())) {
+        py::array_t<float> q({py::ssize_t(rc), py::ssize_t(crag_grid_cc::num_pos())});
+        std::copy(qd.begin(), qd.end(), q.mutable_data()); d["q"] = q;
+    }
+    return d;
+}
+#endif
+
 }  // namespace
 
 PYBIND11_MODULE(HJCDIK_TREE_MODULE_NAME, m) {
@@ -767,4 +837,25 @@ PYBIND11_MODULE(HJCDIK_TREE_MODULE_NAME, m) {
         d["dynamic_shared_bytes"] = i.dynamic_shared_bytes; d["max_threads_per_block"] = i.max_threads_per_block; return d; });
     m.def("lm_kernel_info_f32", &lm_info<float>, py::arg("warps_per_block") = 1);
     m.def("lm_kernel_info_f64", &lm_info<double>, py::arg("warps_per_block") = 1);
+#ifdef HJCDIK_GRID_SELF_CC
+    m.attr("GRID_CC_VARIANT") = HJCDIK_GRID_CC_VARIANT;
+    m.attr("GRID_CC_SPEC_SHA256") = HJCDIK_GRID_CC_SPEC_SHA256;
+    m.attr("GRID_CC_NUM_ROWS") = crag_grid_cc::num_rows();
+    m.attr("GRID_CC_NUM_POS") = crag_grid_cc::num_pos();
+    m.attr("GRID_CC_DYNAMIC_SHARED_BYTES") = crag_grid_cc::dynamic_shared_bytes();
+    m.attr("GRID_CC_JOINT_ORDER") = py::tuple(py::cast(std::vector<std::string>(std::begin(GRID_CC_JOINT_ORDER), std::end(GRID_CC_JOINT_ORDER))));
+    m.attr("GRID_CC_TREE_TO_GRID") = py::tuple(py::cast(std::vector<int>(std::begin(GRID_CC_TREE_TO_GRID), std::end(GRID_CC_TREE_TO_GRID))));
+    m.def("grid_self_collision_f32", &grid_self_collision_py, py::arg("q"));
+    m.def("grid_self_collision_tree_f32", &grid_self_collision_tree_py, py::arg("q"), py::arg("base"));
+    m.def("grid_shadow_enable", [](bool on, bool dump) { crag_grid_cc::shadow_enable(on, dump); }, py::arg("on"), py::arg("dump") = false);
+    m.def("grid_shadow_last", &grid_shadow_last_py);
+    m.def("grid_inject_alloc_failures", [](int n) { crag_grid_cc::inject_alloc_failures(n); }, py::arg("n"),
+          "TEST HOOK (H5): the next n shadow buffer allocations request an impossible size and fail");
+    m.def("grid_shadow_calls", []() { return crag_grid_cc::shadow_calls(); });
+    m.def("grid_set_kernel_mode", [](int mode) { if (mode != 0 && mode != 2) throw std::invalid_argument("mode must be 0 or 2"); crag_grid_cc::set_kernel_mode(mode); }, py::arg("mode"));
+    m.def("grid_kernel_mode", []() { return crag_grid_cc::kernel_mode(); });
+    m.def("grid_self_kernel_info_f32", []() { int a[4]; long long mb = 0; int rc = crag_grid_cc::kernel_attributes(a, &mb);
+        py::dict d; d["num_regs"] = a[0]; d["static_shared_bytes"] = a[1]; d["local_bytes"] = a[2]; d["max_threads_per_block"] = a[3];
+        d["model_device_bytes"] = mb; d["cuda_error"] = rc; return d; });
+#endif
 }

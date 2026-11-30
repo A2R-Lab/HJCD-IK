@@ -210,6 +210,7 @@ def _build_inputs(name: str, urdf_path: Path, ee_link: str, spheres: Optional[Pa
                      "--compiler-options=-fvisibility=hidden,-fvisibility-inlines-hidden,-fno-gnu-unique"],
         link_flags=["--cudart=shared", f"-Xlinker=-rpath={cuda_lib}"],
         artifact_name=f"hjcdik_{_module_name(name)[8:]}.so",   # store file name; the init symbol is the module name
+        python_extension=True,   # GRiD >= 0.7: declare the pybind11 module (checked against the exported PyInit_* symbol)
     )
 
 
