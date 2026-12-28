@@ -1,0 +1,5 @@
+.git
+docs
+build
+Dockerfile*
+**/__pycache__
